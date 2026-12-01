@@ -3,7 +3,8 @@
 Experimental. With `--rendezvous`, Castor coordinates TCP hole punching between two of its
 peers that are both behind home routers, so they can open a direct connection to each other.
 Castor never carries their traffic: it tells each side where the other is, and both connect at
-once (a TCP simultaneous open, RFC 9293).
+once while listening on the same port (a TCP simultaneous open, RFC 9293, or one side's connect
+accepted by the other).
 
 This is the coordinator-based approach discussed on Delving Bitcoin ("TCP hole punching for
 Bitcoin nodes behind home NATs?", topic 2497), with its two message names, `rendezvous` and
@@ -64,7 +65,10 @@ A malformed `punchreg` or `rendezvous` disconnects the peer, like any malformed 
    have the same public address and both sent `local`: they are behind the same NAT, which may
    not loop a connection back to itself. Otherwise B gets `punchfail`.
 4. Each side connects to `peer` from the local port of its connection to Castor, where its NAT
-   mapping is. On Linux that needs `SO_REUSEADDR` and `SO_REUSEPORT` on both sockets.
+   mapping is, and meanwhile listens on that port. The first connection made either way is the
+   link. Both sides use the same two ports, so only one connection between them can exist, and
+   both get it. On Linux that needs `SO_REUSEADDR` and `SO_REUSEPORT` on every socket bound to
+   the port.
 5. B starts the BIP 324 handshake. The two peers should then authenticate each other before
    anything else. For example, each sends its node key and a BIP 340 signature of
    `tagged_hash("rendezvous/auth", session_id || role)`. Here `session_id` is BIP 324's, and
@@ -73,9 +77,11 @@ A malformed `punchreg` or `rendezvous` disconnects the peer, like any malformed 
 ## Timing
 
 There is no clock: Castor sends both `punch` messages at once, and the rest is retries. A side
-retries 250 ms after a refused attempt; a reset can come back while the other side is not yet
-connecting. Otherwise the TCP stack's SYN retransmissions go on until the side gives up after
-10 s. With `peer_local` there are two phases: toward `peer_local` from 0 to 3 s, then toward
+retries 250 ms after a refused attempt; a reset comes back when its SYN arrives before the other
+side listens (loopback, a LAN, or a NAT that resets). Without the listener, both connects would
+have to coincide within the round trip. Through a NAT that drops unsolicited SYNs, the TCP
+stack's SYN retransmissions go on until the other side's SYN has opened its mapping. A side
+gives up after 10 s. With `peer_local` there are two phases: toward `peer_local` from 0 to 3 s, then toward
 `peer` from 3 to 10 s. A side skips the first phase when `peer_local`'s address is its own.
 
 A registrant should send a `ping` at least every 2 minutes, so that its NAT mapping survives
