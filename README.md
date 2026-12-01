@@ -126,6 +126,7 @@ Starting `bridge` without either `--build-forest` or `--steady-state` is an erro
 | `--forest-chaser-workers` | half the CPUs | Bootstrap: parent-hashing workers |
 | `--forest-leaf-capacity` | leaf count | Bootstrap: preallocate more leaf positions |
 | `--forest-no-mlock` | | Don't lock forest pages in RAM |
+| `--rendezvous` | | Steady state: coordinate TCP hole punching between peers (experimental, see [docs/rendezvous.md](docs/rendezvous.md)) |
 
 When you build the forest, the output paths must not already exist. Run `bridge --help` or
 `bridge-hints --help` to see every option.
@@ -159,6 +160,9 @@ fetch blocks from a regular Bitcoin peer.
 
 Inbound connections are capped at 64 peers. Peers that misbehave or send too much traffic are
 disconnected.
+
+With `--rendezvous`, Castor also coordinates TCP hole punching between two of its peers behind
+NATs, advertising service bit 26 (experimental): see [docs/rendezvous.md](docs/rendezvous.md).
 
 ## Operations
 

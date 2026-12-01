@@ -156,6 +156,7 @@ pub fn run_bridge() -> anyhow::Result<()> {
             Some(header_index),
             recent_blocks,
             block_notifier_rx,
+            cli_options.rendezvous,
         )?;
         return prover.keep_up();
     }
@@ -191,8 +192,12 @@ fn start_p2p(
     header_index: Option<Arc<HeaderIndex>>,
     recent_blocks: Arc<RecentBlocks>,
     block_notifier: std::sync::mpsc::Receiver<bitcoin::BlockHash>,
+    rendezvous: bool,
 ) -> anyhow::Result<()> {
     info!("Starting P2PV2-only BIP 183 proof server");
+    if rendezvous {
+        info!("Coordinating hole punching between peers (rendezvous, service bit 26)");
+    }
     let p2p_port = env::var("P2P_PORT").unwrap_or_else(|_| "8333".into());
     let p2p_address = format!(
         "{}:{}",
@@ -209,6 +214,7 @@ fn start_p2p(
         header_index,
         header_source,
         recent_blocks,
+        rendezvous,
     };
     node::Node::run(p2p_address, worker_context, block_notifier)?;
     Ok(())

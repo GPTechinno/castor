@@ -103,6 +103,13 @@ use crate::chaininterface::Blockchain;
 use crate::chainview::ChainView;
 use crate::header_index::HeaderIndex;
 use crate::recent_blocks::RecentBlocks;
+use crate::rendezvous;
+use crate::rendezvous::FailReason;
+use crate::rendezvous::Pairing;
+use crate::rendezvous::PunchFail;
+use crate::rendezvous::PunchReg;
+use crate::rendezvous::Rendezvous;
+use crate::rendezvous::RendezvousTable;
 use crate::udata::CompactBlockProof;
 use crate::udata::CompactLeafData;
 
@@ -151,6 +158,14 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BAN_DURATION: Duration = Duration::from_secs(60 * 60);
 const POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const PEER_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Poller token of a worker's rendezvous waker, never given to a peer.
+const WAKE_TOKEN: Token = Token(usize::MAX);
+/// Rendezvous requests a peer may queue between two worker passes.
+const MAX_QUEUED_RENDEZVOUS: usize = 8;
+/// Small control messages a peer may have queued ahead of bulk output.
+const MAX_PENDING_CONTROL: usize = 8;
+/// Punches waiting for the worker that owns their peer.
+const MAX_MAILBOX_PUNCHES: usize = 64;
 
 /// Admission state shared by the acceptor and all workers.
 type SharedPeerRegistry = Arc<Mutex<PeerRegistry>>;
@@ -496,6 +511,66 @@ pub struct WorkerContext {
 
     /// Network magic used by the encrypted transport.
     pub magic: Magic,
+
+    /// Coordinate TCP hole punching between peers: advertise
+    /// [`rendezvous::NODE_RENDEZVOUS`] and answer `punchreg` and `rendezvous`.
+    pub rendezvous: bool,
+}
+
+/// Locks a mutex, recovering it if a panicking thread poisoned it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Rendezvous state shared by the workers.
+///
+/// A punch for a peer owned by another worker goes into that worker's mailbox
+/// and wakes its poller, so both sides of a rendezvous get their `punch` in the
+/// same turn.
+struct RendezvousHub {
+    table: Mutex<RendezvousTable>,
+    mailboxes: Vec<Mutex<Vec<(usize, rendezvous::Punch)>>>,
+    wakers: Mutex<Vec<Option<Arc<mio::Waker>>>>,
+}
+
+impl RendezvousHub {
+    fn new(workers: usize) -> Self {
+        Self {
+            table: Mutex::new(RendezvousTable::default()),
+            mailboxes: (0..workers).map(|_| Mutex::new(Vec::new())).collect(),
+            wakers: Mutex::new(vec![None; workers]),
+        }
+    }
+
+    /// Leaves `punch` for `peer_id` in `worker`'s mailbox and wakes it.
+    fn post(&self, worker: usize, peer_id: usize, punch: rendezvous::Punch) -> bool {
+        let Some(mailbox) = self.mailboxes.get(worker) else {
+            return false;
+        };
+        {
+            let mut mailbox = lock(mailbox);
+            if mailbox.len() >= MAX_MAILBOX_PUNCHES {
+                return false;
+            }
+            mailbox.push((peer_id, punch));
+        }
+        let waker = lock(&self.wakers).get(worker).cloned().flatten();
+        if let Some(waker) = waker {
+            if let Err(error) = waker.wake() {
+                debug!("Failed to wake P2P worker {worker}: {error}");
+            }
+        }
+        true
+    }
+}
+
+/// A rendezvous message decoded from a peer, handled by its worker.
+#[derive(Debug)]
+enum RendezvousRequest {
+    Register(PunchReg),
+    Rendezvous(Rendezvous),
 }
 
 /// Errors that prevent the P2P server from starting.
@@ -542,7 +617,10 @@ impl Node {
     ) -> Result<(), NodeError> {
         let listener = TcpListener::bind(address).map_err(NodeError::Bind)?;
         let registry = Arc::new(Mutex::new(PeerRegistry::new(MAX_PEERS)));
-        let workers = Self::create_workers(&worker_context, &registry)?;
+        let rendezvous = worker_context
+            .rendezvous
+            .then(|| Arc::new(RendezvousHub::new(WORKERS_PER_CLUSTER)));
+        let workers = Self::create_workers(&worker_context, &registry, rendezvous.as_ref())?;
         let acceptor = Acceptor {
             block_notifier,
             listener,
@@ -567,12 +645,19 @@ impl Node {
     fn create_workers(
         context: &WorkerContext,
         registry: &SharedPeerRegistry,
+        rendezvous: Option<&Arc<RendezvousHub>>,
     ) -> Result<Vec<SyncSender<WorkerMessage>>, NodeError> {
         let mut workers = Vec::with_capacity(WORKERS_PER_CLUSTER);
         for id in 0..WORKERS_PER_CLUSTER {
             let (sender, receiver) = std::sync::mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
-            let worker = Worker::new(id, context.clone(), receiver, registry.clone())
-                .map_err(NodeError::WorkerPoll)?;
+            let worker = Worker::new(
+                id,
+                context.clone(),
+                receiver,
+                registry.clone(),
+                rendezvous.cloned(),
+            )
+            .map_err(NodeError::WorkerPoll)?;
             std::thread::Builder::new()
                 .name(format!("bridge-p2p-worker-{id}"))
                 .spawn(move || {
@@ -620,6 +705,7 @@ struct Worker {
     peers: HashMap<Token, PeerConnection>,
     poller: mio::Poll,
     registry: SharedPeerRegistry,
+    rendezvous: Option<Arc<RendezvousHub>>,
 }
 
 impl Worker {
@@ -628,7 +714,15 @@ impl Worker {
         context: WorkerContext,
         messages: Receiver<WorkerMessage>,
         registry: SharedPeerRegistry,
+        rendezvous: Option<Arc<RendezvousHub>>,
     ) -> std::io::Result<Self> {
+        let poller = mio::Poll::new()?;
+        if let Some(hub) = &rendezvous {
+            let waker = Arc::new(mio::Waker::new(poller.registry(), WAKE_TOKEN)?);
+            if let Some(slot) = lock(&hub.wakers).get_mut(id) {
+                *slot = Some(waker);
+            }
+        }
         Ok(Self {
             context,
             events: Events::with_capacity(EVENT_CAPACITY),
@@ -636,8 +730,9 @@ impl Worker {
             messages,
             next_token: 0,
             peers: HashMap::new(),
-            poller: mio::Poll::new()?,
+            poller,
             registry,
+            rendezvous,
         })
     }
 
@@ -647,6 +742,7 @@ impl Worker {
             if !self.handle_messages()? {
                 return Ok(());
             }
+            self.deliver_mailbox();
 
             match self.poller.poll(&mut self.events, Some(POLL_TIMEOUT)) {
                 Ok(()) => self.handle_events(),
@@ -719,7 +815,7 @@ impl Worker {
         for _ in 0..attempts {
             let token = Token(self.next_token);
             self.next_token = self.next_token.wrapping_add(1);
-            if !self.peers.contains_key(&token) {
+            if token != WAKE_TOKEN && !self.peers.contains_key(&token) {
                 return Some(token);
             }
         }
@@ -771,6 +867,10 @@ impl Worker {
             .collect();
 
         for (token, readable, writable, closed) in ready {
+            if token == WAKE_TOKEN {
+                self.deliver_mailbox();
+                continue;
+            }
             if closed {
                 self.remove_peer(token, &PeerError::Disconnected);
                 continue;
@@ -811,8 +911,116 @@ impl Worker {
                 }
             }
 
+            self.handle_rendezvous(token);
             if let Err(error) = self.refresh_interest(token) {
                 self.remove_peer(token, &error);
+            }
+        }
+    }
+
+    fn token_of(&self, peer_id: usize) -> Option<Token> {
+        self.peers
+            .iter()
+            .find_map(|(token, connection)| (connection.id == peer_id).then_some(*token))
+    }
+
+    /// Queues a control message for a peer and makes sure it gets written.
+    fn queue_control(&mut self, token: Token, payload: Vec<u8>) {
+        let Some(connection) = self.peers.get_mut(&token) else {
+            return;
+        };
+        connection.peer.queue_control(payload);
+        if let Err(error) = self.refresh_interest(token) {
+            self.remove_peer(token, &error);
+        }
+    }
+
+    /// Delivers the punches other workers left for this worker's peers.
+    fn deliver_mailbox(&mut self) {
+        let Some(hub) = self.rendezvous.clone() else {
+            return;
+        };
+        let punches = std::mem::take(&mut *lock(&hub.mailboxes[self.id]));
+        for (peer_id, punch) in punches {
+            if let Some(token) = self.token_of(peer_id) {
+                self.queue_control(token, punch.encode());
+            }
+        }
+    }
+
+    /// Handles the rendezvous requests a peer sent.
+    fn handle_rendezvous(&mut self, token: Token) {
+        let Some(hub) = self.rendezvous.clone() else {
+            return;
+        };
+        let Some(connection) = self.peers.get_mut(&token) else {
+            return;
+        };
+        let requests = connection.peer.take_rendezvous_requests();
+        let me = rendezvous::Connection {
+            peer_id: connection.id,
+            worker: self.id,
+            address: connection.address,
+        };
+        let now = Instant::now();
+        for request in requests {
+            match request {
+                RendezvousRequest::Register(registration) => {
+                    let (outcome, slots) = {
+                        let mut table = lock(&hub.table);
+                        let outcome = table.register(me, registration, now);
+                        (outcome, table.slot_count())
+                    };
+                    debug!(
+                        "Rendezvous registration from peer {} at {}: {:?}, {} slots in all",
+                        me.peer_id, me.address, outcome, slots
+                    );
+                }
+                RendezvousRequest::Rendezvous(request) => {
+                    let pairing = lock(&hub.table).rendezvous(me, request, now);
+                    match pairing {
+                        Pairing::Fail(fail) => {
+                            debug!(
+                                "Rendezvous request from peer {} failed: {:?}",
+                                me.peer_id, fail.reason
+                            );
+                            self.queue_control(token, fail.encode());
+                        }
+                        Pairing::Punch {
+                            registrant,
+                            to_registrant,
+                            to_requester,
+                        } => {
+                            let delivered = if registrant.worker == self.id {
+                                match self.token_of(registrant.peer_id) {
+                                    Some(registrant_token) => {
+                                        self.queue_control(
+                                            registrant_token,
+                                            to_registrant.encode(),
+                                        );
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            } else {
+                                hub.post(registrant.worker, registrant.peer_id, to_registrant)
+                            };
+                            if delivered {
+                                info!(
+                                    "Rendezvous: peers {} and {} told to punch",
+                                    me.peer_id, registrant.peer_id
+                                );
+                                self.queue_control(token, to_requester.encode());
+                            } else {
+                                let fail = PunchFail {
+                                    nonce: to_requester.nonce,
+                                    reason: FailReason::RateLimited,
+                                };
+                                self.queue_control(token, fail.encode());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -850,6 +1058,9 @@ impl Worker {
         let Some(mut connection) = self.peers.remove(&token) else {
             return;
         };
+        if let Some(hub) = &self.rendezvous {
+            lock(&hub.table).remove(connection.id);
+        }
         if let Err(error) = self.poller.registry().deregister(&mut connection.stream) {
             debug!(
                 "Failed to deregister peer {} at {}: {}",
@@ -1089,9 +1300,13 @@ struct Peer {
     /// At most one bounded getdata batch; input pauses until output drains.
     pending_inventory: VecDeque<Inventory>,
     pending_announcement: Option<BlockHash>,
+    /// Small control messages, written before any bulk output.
+    pending_control: VecDeque<Vec<u8>>,
     rate_limiter: MessageRateLimiter,
     read_buffer: Vec<u8>,
     read_position: usize,
+    /// Rendezvous requests waiting for the worker.
+    rendezvous_requests: Vec<RendezvousRequest>,
     write_buffer: Vec<u8>,
     write_position: usize,
 }
@@ -1115,9 +1330,11 @@ impl Peer {
             packet_size: None,
             pending_inventory: VecDeque::new(),
             pending_announcement: None,
+            pending_control: VecDeque::new(),
             rate_limiter: MessageRateLimiter::new(now),
             read_buffer: Vec::new(),
             read_position: 0,
+            rendezvous_requests: Vec::new(),
             write_buffer,
             write_position: 0,
         })
@@ -1125,6 +1342,24 @@ impl Peer {
 
     fn is_established(&self) -> bool {
         self.handshake.is_none() && self.inbound.is_some() && self.outbound.is_some()
+    }
+
+    fn take_rendezvous_requests(&mut self) -> Vec<RendezvousRequest> {
+        std::mem::take(&mut self.rendezvous_requests)
+    }
+
+    fn queue_rendezvous_request(&mut self, request: RendezvousRequest) {
+        if self.rendezvous_requests.len() < MAX_QUEUED_RENDEZVOUS {
+            self.rendezvous_requests.push(request);
+        }
+    }
+
+    /// Queues an encoded message ahead of bulk output. Dropped when the peer
+    /// has not completed its handshake or already has too many queued.
+    fn queue_control(&mut self, payload: Vec<u8>) {
+        if self.is_established() && self.pending_control.len() < MAX_PENDING_CONTROL {
+            self.pending_control.push_back(payload);
+        }
     }
 
     /// Returns the first software announcement observed by the worker.
@@ -1419,7 +1654,10 @@ impl Peer {
                 let request = if packet_type == PacketType::Genuine
                     && matches!(decision, RateLimitDecision::Allow)
                 {
-                    Some(V2Codec::decode(&message[1..])?)
+                    Some(V2Codec::decode_with(
+                        &message[1..],
+                        self.context.rendezvous,
+                    )?)
                 } else {
                     None
                 };
@@ -1461,7 +1699,9 @@ impl Peer {
             if self.write_position == self.write_buffer.len() {
                 self.write_buffer.clear();
                 self.write_position = 0;
-                if let Some(response) = self.next_get_data_response()? {
+                if let Some(payload) = self.pending_control.pop_front() {
+                    self.send_payload(&payload)?;
+                } else if let Some(response) = self.next_get_data_response()? {
                     self.send_message(response)?;
                 } else if let Some(hash) = self.pending_announcement.take() {
                     self.send_message(NetworkMessage::Inv(vec![Inventory::Block(hash)]))?;
@@ -1502,6 +1742,7 @@ impl Peer {
 
     fn wants_write(&self) -> bool {
         self.write_position < self.write_buffer.len()
+            || !self.pending_control.is_empty()
             || !self.pending_inventory.is_empty()
             || self.pending_announcement.is_some()
     }
@@ -1549,6 +1790,14 @@ impl Peer {
             V2Message::Bitcoin(request) => self.handle_bitcoin_message(request),
             V2Message::GetUtreexoProof(request) => self.handle_get_utreexo_proof(request),
             V2Message::UtreexoProof(_) => Ok(()),
+            V2Message::PunchReg(registration) => {
+                self.queue_rendezvous_request(RendezvousRequest::Register(registration));
+                Ok(())
+            }
+            V2Message::Rendezvous(request) => {
+                self.queue_rendezvous_request(RendezvousRequest::Rendezvous(request));
+                Ok(())
+            }
             V2Message::Ignored => Ok(()),
         }
     }
@@ -1699,8 +1948,11 @@ impl Peer {
     }
 
     fn advertised_services(&self) -> ServiceFlags {
-        let services =
+        let mut services =
             ServiceFlags::WITNESS | ServiceFlags::P2P_V2 | ServiceFlags::from(NODE_UTREEXO);
+        if self.context.rendezvous {
+            services |= ServiceFlags::from(rendezvous::NODE_RENDEZVOUS);
+        }
         if self.context.recent_blocks.is_ready() {
             services | ServiceFlags::NETWORK_LIMITED
         } else {
@@ -1983,6 +2235,8 @@ enum V2Message {
     Bitcoin(NetworkMessage),
     UtreexoProof(UtreexoProof),
     GetUtreexoProof(GetUtreexoProof),
+    PunchReg(PunchReg),
+    Rendezvous(Rendezvous),
     Ignored,
 }
 
@@ -2006,6 +2260,8 @@ impl V2Codec {
                 request.consensus_encode(&mut buffer)?;
                 Ok(buffer)
             }
+            V2Message::PunchReg(registration) => Ok(registration.encode()),
+            V2Message::Rendezvous(request) => Ok(request.encode()),
             V2Message::Ignored => Err(PeerError::CannotEncodeIgnoredMessage),
         }
     }
@@ -2067,12 +2323,19 @@ impl V2Codec {
     ///
     /// Only request messages handled by this server are parsed. All other short
     /// IDs and long commands become [`V2Message::Ignored`].
+    #[cfg(test)]
     fn decode(buffer: &[u8]) -> Result<V2Message, PeerError> {
+        Self::decode_with(buffer, false)
+    }
+
+    /// Like `decode`, also parsing the rendezvous requests when `rendezvous`
+    /// is set; otherwise they are ignored like any unknown command.
+    fn decode_with(buffer: &[u8], rendezvous: bool) -> Result<V2Message, PeerError> {
         let Some((&short_id, payload)) = buffer.split_first() else {
             return Err(PeerError::MissingShortId);
         };
         match short_id {
-            0 => Self::decode_long_command(payload),
+            0 => Self::decode_long_command(payload, rendezvous),
             11 => Ok(V2Message::Bitcoin(NetworkMessage::GetData(
                 Self::decode_get_data(payload)?,
             ))),
@@ -2090,7 +2353,7 @@ impl V2Codec {
         }
     }
 
-    fn decode_long_command(buffer: &[u8]) -> Result<V2Message, PeerError> {
+    fn decode_long_command(buffer: &[u8], rendezvous: bool) -> Result<V2Message, PeerError> {
         let Some(command_bytes) = buffer.get(..12) else {
             return Err(PeerError::MissingCommand);
         };
@@ -2138,6 +2401,12 @@ impl V2Codec {
             "getcfilters" => Ok(V2Message::Bitcoin(NetworkMessage::GetCFilters(
                 Self::decode_exact(payload)?,
             ))),
+            rendezvous::PUNCHREG if rendezvous => {
+                Ok(V2Message::PunchReg(PunchReg::decode(payload)?))
+            }
+            rendezvous::RENDEZVOUS if rendezvous => {
+                Ok(V2Message::Rendezvous(Rendezvous::decode(payload)?))
+            }
             _ => Ok(V2Message::Ignored),
         }
     }
@@ -2699,6 +2968,7 @@ mod tests {
             header_index: None,
             header_source: None,
             magic: Magic::REGTEST,
+            rendezvous: false,
         }
     }
 
@@ -3049,6 +3319,245 @@ mod tests {
         std::fs::remove_dir_all(storage).expect("remove test storage");
     }
 
+    type TestClient = Protocol<BufReader<std::net::TcpStream>, std::net::TcpStream>;
+
+    /// Connects a v2 client and exchanges versions. Returns the client, its own
+    /// address and the services the server advertised.
+    fn rendezvous_client(address: SocketAddr) -> (TestClient, SocketAddr, ServiceFlags) {
+        let stream = std::net::TcpStream::connect(address).expect("connect test peer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set read timeout");
+        let local = stream.local_addr().expect("read client address");
+        let reader = BufReader::new(stream.try_clone().expect("clone test peer stream"));
+        let mut protocol = Protocol::new(
+            Magic::REGTEST.to_bytes(),
+            Role::Initiator,
+            None,
+            None,
+            reader,
+            stream,
+        )
+        .expect("complete client handshake");
+        let peer = bitcoin::p2p::address::Address::new(&address, ServiceFlags::NONE);
+        let version = VersionMessage {
+            version: 70016,
+            services: ServiceFlags::WITNESS | ServiceFlags::P2P_V2,
+            timestamp: 0,
+            receiver: peer.clone(),
+            sender: peer,
+            nonce: 7,
+            user_agent: "/rendezvous-test/".to_owned(),
+            start_height: 0,
+            relay: false,
+        };
+        protocol
+            .write(&Payload::genuine(
+                V2Codec::encode(&V2Message::Bitcoin(NetworkMessage::Version(version))).unwrap(),
+            ))
+            .unwrap();
+        let V2Message::Bitcoin(NetworkMessage::Version(server)) =
+            V2Codec::decode(protocol.read().unwrap().contents()).unwrap()
+        else {
+            panic!("expected server version");
+        };
+        assert_eq!(
+            V2Codec::decode(protocol.read().unwrap().contents()).unwrap(),
+            V2Message::Bitcoin(NetworkMessage::Verack)
+        );
+        (protocol, local, server.services)
+    }
+
+    /// Waits for the pong to a ping, so every earlier message was handled.
+    fn sync(client: &mut TestClient, nonce: u64) {
+        client
+            .write(&Payload::genuine(
+                V2Codec::encode(&V2Message::Bitcoin(NetworkMessage::Ping(nonce))).unwrap(),
+            ))
+            .unwrap();
+        loop {
+            let response = client.read().expect("receive pong");
+            let contents = response.contents();
+            if contents[0] == 19 && deserialize::<u64>(&contents[1..]).unwrap() == nonce {
+                return;
+            }
+        }
+    }
+
+    /// Reads up to the next long command and returns its name and payload.
+    fn read_long_command(client: &mut TestClient) -> (String, Vec<u8>) {
+        loop {
+            let response = client.read().expect("receive message");
+            let contents = response.contents();
+            if contents[0] == 0 {
+                let name = &contents[1..13];
+                let length = name.iter().position(|&byte| byte == 0).unwrap_or(12);
+                return (
+                    String::from_utf8(name[..length].to_vec()).unwrap(),
+                    contents[13..].to_vec(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rendezvous_requests_decode_only_when_enabled() {
+        let registration = PunchReg {
+            slots: vec![[1; 32]],
+            local: None,
+        };
+        let encoded = V2Codec::encode(&V2Message::PunchReg(registration.clone())).unwrap();
+        assert_eq!(V2Codec::decode(&encoded).unwrap(), V2Message::Ignored);
+        assert_eq!(
+            V2Codec::decode_with(&encoded, true).unwrap(),
+            V2Message::PunchReg(registration)
+        );
+        // Malformed when enabled, still ignored when not.
+        let mut malformed = encoded.clone();
+        malformed.push(0);
+        assert_eq!(V2Codec::decode(&malformed).unwrap(), V2Message::Ignored);
+        assert!(V2Codec::decode_with(&malformed, true).is_err());
+    }
+
+    #[test]
+    fn rendezvous_tells_registrant_and_requester_to_punch() {
+        let storage = recent_block_test_storage("rendezvous");
+        let mut context = test_worker_context(&storage);
+        context.rendezvous = true;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let (_notifier, notifications) = std::sync::mpsc::channel();
+        Node::run(address, context.clone(), notifications).unwrap();
+
+        // Connections go to the workers in turn: the registrant and the first
+        // requester have different workers, the second requester the
+        // registrant's own.
+        let (mut registrant, registrant_address, services) = rendezvous_client(address);
+        assert!(services.has(ServiceFlags::from(rendezvous::NODE_RENDEZVOUS)));
+        let (mut requester, requester_address, _) = rendezvous_client(address);
+        let _others: Vec<_> = (2..WORKERS_PER_CLUSTER)
+            .map(|_| rendezvous_client(address))
+            .collect();
+        let (mut neighbour, neighbour_address, _) = rendezvous_client(address);
+
+        let slot = [7; 32];
+        let other_slot = [9; 32];
+        let registrant_local: SocketAddr = "192.168.1.20:50001".parse().unwrap();
+        let requester_local: SocketAddr = "192.168.1.21:50002".parse().unwrap();
+        registrant
+            .write(&Payload::genuine(
+                PunchReg {
+                    slots: vec![slot, other_slot],
+                    local: Some(registrant_local),
+                }
+                .encode(),
+            ))
+            .unwrap();
+        sync(&mut registrant, 1);
+
+        requester
+            .write(&Payload::genuine(
+                Rendezvous {
+                    nonce: 4,
+                    slot: [8; 32],
+                    local: None,
+                }
+                .encode(),
+            ))
+            .unwrap();
+        let (command, payload) = read_long_command(&mut requester);
+        assert_eq!(command, rendezvous::PUNCHFAIL);
+        assert_eq!(
+            PunchFail::decode(&payload).unwrap(),
+            PunchFail {
+                nonce: 4,
+                reason: FailReason::UnknownSlot
+            }
+        );
+
+        requester
+            .write(&Payload::genuine(
+                Rendezvous {
+                    nonce: 5,
+                    slot,
+                    local: Some(requester_local),
+                }
+                .encode(),
+            ))
+            .unwrap();
+        let (command, payload) = read_long_command(&mut requester);
+        assert_eq!(command, rendezvous::PUNCH);
+        assert_eq!(
+            rendezvous::Punch::decode(&payload).unwrap(),
+            rendezvous::Punch {
+                nonce: 5,
+                slot,
+                role: rendezvous::PunchRole::Initiator,
+                peer: registrant_address,
+                peer_local: Some(registrant_local),
+            }
+        );
+        let (command, payload) = read_long_command(&mut registrant);
+        assert_eq!(command, rendezvous::PUNCH);
+        assert_eq!(
+            rendezvous::Punch::decode(&payload).unwrap(),
+            rendezvous::Punch {
+                nonce: 5,
+                slot,
+                role: rendezvous::PunchRole::Responder,
+                peer: requester_address,
+                peer_local: Some(requester_local),
+            }
+        );
+
+        neighbour
+            .write(&Payload::genuine(
+                Rendezvous {
+                    nonce: 6,
+                    slot: other_slot,
+                    local: None,
+                }
+                .encode(),
+            ))
+            .unwrap();
+        let (command, payload) = read_long_command(&mut neighbour);
+        assert_eq!(command, rendezvous::PUNCH);
+        let punch = rendezvous::Punch::decode(&payload).unwrap();
+        assert_eq!(punch.peer, registrant_address);
+        assert_eq!(punch.peer_local, None);
+        let (command, payload) = read_long_command(&mut registrant);
+        assert_eq!(command, rendezvous::PUNCH);
+        let punch = rendezvous::Punch::decode(&payload).unwrap();
+        assert_eq!(punch.nonce, 6);
+        assert_eq!(punch.peer, neighbour_address);
+
+        // The registrant's slots go with its connection.
+        drop(registrant);
+        std::thread::sleep(Duration::from_millis(300));
+        requester
+            .write(&Payload::genuine(
+                Rendezvous {
+                    nonce: 7,
+                    slot: other_slot,
+                    local: None,
+                }
+                .encode(),
+            ))
+            .unwrap();
+        let (command, payload) = read_long_command(&mut requester);
+        assert_eq!(command, rendezvous::PUNCHFAIL);
+        assert_eq!(
+            PunchFail::decode(&payload).unwrap().reason,
+            FailReason::UnknownSlot
+        );
+
+        drop(requester);
+        drop(neighbour);
+        drop(context);
+        std::fs::remove_dir_all(storage).unwrap();
+    }
+
     #[test]
     fn slow_and_malformed_peers_do_not_block_compact_bip183_proof_service() {
         exercise_proof_service(None);
@@ -3118,8 +3627,8 @@ mod tests {
 
         let registry = Arc::new(Mutex::new(PeerRegistry::new(16)));
         let (sender, receiver) = std::sync::mpsc::channel();
-        let worker =
-            Worker::new(0, context, receiver, registry.clone()).expect("create evented worker");
+        let worker = Worker::new(0, context, receiver, registry.clone(), None)
+            .expect("create evented worker");
         let worker_thread = std::thread::spawn(move || worker.run());
 
         let mut slow_clients = Vec::new();

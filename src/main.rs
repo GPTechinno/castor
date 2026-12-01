@@ -16,6 +16,7 @@ mod parallel_forest;
 mod position_timing;
 mod prover;
 mod recent_blocks;
+mod rendezvous;
 
 mod block_index;
 mod chaininterface;

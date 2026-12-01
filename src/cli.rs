@@ -54,6 +54,11 @@ pub struct CliArgs {
     #[clap(long)]
     pub forest_no_mlock: bool,
 
+    /// Coordinate TCP hole punching between peers behind NATs (experimental):
+    /// advertise service bit 26 and answer `punchreg` and `rendezvous`.
+    #[clap(long, requires = "steady_state")]
+    pub rendezvous: bool,
+
     /// The network we are operating on
     #[clap(long, short = 'n', default_value = "bitcoin")]
     pub network: Network,
